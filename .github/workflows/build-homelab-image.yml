@@ -80,7 +80,7 @@ jobs:
               apt-get update -qq
               DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
                 cmake clang libclang-dev pkg-config nasm python3 build-essential >/dev/null
-              cargo test --manifest-path patches/llm_runtime/Cargo.toml --features ureq-client,schema should_replay_streamed_gemini_signature_result_into_next_request
+              cargo test --manifest-path patches/llm_runtime/Cargo.toml --no-default-features --features ureq-client,schema should_replay_streamed_gemini_signature_result_into_next_request
               cargo build --release -p affine_server_native
               ls -lh /cache/target/release/libaffine_server_native.so
               cp /cache/target/release/libaffine_server_native.so /src/out/server-native.x64.node
