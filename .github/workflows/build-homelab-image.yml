@@ -73,8 +73,9 @@ jobs:
             -v "${GITHUB_WORKSPACE}/.ci-cache/target:/cache/target" \
             -w /src \
             "${RUST_IMAGE}" \
-            bash -lc '
+            bash -c '
               set -euo pipefail
+              export PATH="/usr/local/cargo/bin:$PATH"
               trap "chown -R ${HOST_UID}:${HOST_GID} /src/.ci-cache /src/out 2>/dev/null || true" EXIT
               apt-get update -qq
               DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
