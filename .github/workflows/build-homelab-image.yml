@@ -1,12 +1,17 @@
-name: Build Homelab AFFiNE Image
+name: Build & Deploy Homelab AFFiNE
 
 on:
   workflow_dispatch:
     inputs:
       tag_suffix:
-        description: "Image tag suffix (default: homelab.1)"
+        description: "Image tag suffix (default: homelab.2)"
         required: false
-        default: "homelab.1"
+        default: "homelab.2"
+      rebuild_native:
+        description: "Rebuild Rust server-native.x64.node"
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - homelab-mcp-gemini-fixes
@@ -15,6 +20,7 @@ on:
       - "Cargo.lock"
       - "patches/**"
       - "packages/backend/native/**"
+      - "packages/backend/server/**"
       - ".github/workflows/build-homelab-image.yml"
 
 permissions:
@@ -23,26 +29,48 @@ permissions:
 
 env:
   BASE_IMAGE: ghcr.io/toeverything/affine:2026.12.27-canary.904
+  NATIVE_BASE_IMAGE: ghcr.io/thomasnguyen-196/affine:2026.12.27-canary.904-homelab.1
   RUST_IMAGE: rust:1.97.1-bookworm
   IMAGE_NAME: ghcr.io/thomasnguyen-196/affine
 
 jobs:
-  build-and-push:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+      server: ${{ steps.filter.outputs.server }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "native=${{ inputs.rebuild_native }}" >> "$GITHUB_OUTPUT"
+            echo "server=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "packages/backend/server/")
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(Cargo\.toml|Cargo\.lock|patches/|packages/backend/native/)'; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(packages/backend/server/|\.github/workflows/build-homelab-image\.yml)'; then
+            echo "server=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "server=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-native:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set image tag
-        id: meta
-        run: |
-          SUFFIX="${{ inputs.tag_suffix || 'homelab.1' }}"
-          BASE_TAG="${BASE_IMAGE##*:}"
-          echo "full_tag=${IMAGE_NAME}:${BASE_TAG}-${SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "latest_tag=${IMAGE_NAME}:homelab-latest" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
 
       - name: Free extra disk space on runner
         run: |
@@ -61,7 +89,7 @@ jobs:
           restore-keys: |
             affine-native-bookworm-1.97.1-
 
-      - name: Test Gemini signature replay & build affine_server_native (Bookworm / glibc 2.36)
+      - name: Test Gemini signature replay & build affine_server_native
         run: |
           mkdir -p .ci-cache/cargo-home .ci-cache/target out
           docker run --rm \
@@ -83,7 +111,6 @@ jobs:
                 cmake clang libclang-dev pkg-config nasm python3 build-essential >/dev/null
               cargo test --manifest-path patches/llm_runtime/Cargo.toml --no-default-features --features ureq-client,schema should_replay_streamed_gemini_signature_result_into_next_request
               cargo build --release -p affine_server_native
-              ls -lh /cache/target/release/libaffine_server_native.so
               cp /cache/target/release/libaffine_server_native.so /src/out/server-native.x64.node
             '
           ls -lh out/server-native.x64.node
@@ -98,20 +125,96 @@ jobs:
             .ci-cache/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-      - name: Build final AFFiNE image with patched native binary
+      - name: Upload server-native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: server-native-x64
+          path: out/server-native.x64.node
+          if-no-files-found: error
+
+  build-and-push:
+    needs: [changes, build-native]
+    if: always() && (needs.changes.outputs.native == 'true' || needs.changes.outputs.server == 'true') && needs.build-native.result != 'failure' && needs.build-native.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      full_tag: ${{ steps.meta.outputs.full_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image tags
+        id: meta
         run: |
-          cat > out/Dockerfile <<EOF
-          FROM ${BASE_IMAGE}
-          COPY server-native.x64.node /app/dist/server-native.x64.node
-          EOF
+          BASE_TAG="${BASE_IMAGE##*:}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag_suffix }}" ]; then
+            SUFFIX="${{ inputs.tag_suffix }}"
+          else
+            SUFFIX="homelab.${{ github.run_number }}"
+          fi
+          echo "full_tag=${IMAGE_NAME}:${BASE_TAG}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${IMAGE_NAME}:homelab-latest" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Obtain server-native.x64.node
+        run: |
+          mkdir -p out ./packages/backend/native
+
+      - name: Download freshly built native artifact
+        if: needs.changes.outputs.native == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: server-native-x64
+          path: ./out
+
+      - name: Reuse native artifact from homelab.1 image (skips Rust rebuild)
+        if: needs.changes.outputs.native != 'true'
+        run: |
+          cid=$(docker create "${NATIVE_BASE_IMAGE}")
+          docker cp "$cid:/app/dist/server-native.x64.node" ./out/server-native.x64.node
+          docker rm "$cid"
+          ls -lh ./out/server-native.x64.node
+
+      - name: Setup Node.js and build @affine/server
+        if: needs.changes.outputs.server == 'true'
+        uses: ./.github/actions/setup-node
+        with:
+          electron-install: false
+          extra-flags: workspaces focus @affine/server @types/affine__env
+
+      - name: Bundle @affine/server (dist/main.js)
+        if: needs.changes.outputs.server == 'true'
+        run: |
+          cp ./out/server-native.x64.node ./packages/backend/native/server-native.x64.node
+          cp ./out/server-native.x64.node ./packages/backend/native/server-native.node
+          yarn workspace @affine/server build
+          ls -lh ./packages/backend/server/dist/
+          cp ./packages/backend/server/dist/main.js ./out/main.js
+          if [ -f ./packages/backend/server/dist/main.js.map ]; then
+            cp ./packages/backend/server/dist/main.js.map ./out/main.js.map
+          fi
+
+      - name: Build final AFFiNE image
+        run: |
+          {
+            echo "FROM ${BASE_IMAGE}"
+            echo "COPY server-native.x64.node /app/dist/server-native.x64.node"
+            if [ -f ./out/main.js ]; then
+              echo "COPY main.js /app/dist/main.js"
+            fi
+            if [ -f ./out/main.js.map ]; then
+              echo "COPY main.js.map /app/dist/main.js.map"
+            fi
+          } > ./out/Dockerfile
+          cat ./out/Dockerfile
           docker build \
-            -f out/Dockerfile \
+            -f ./out/Dockerfile \
             -t "${{ steps.meta.outputs.full_tag }}" \
             -t "${{ steps.meta.outputs.latest_tag }}" \
             -t "${IMAGE_NAME}:sha-${{ steps.meta.outputs.short_sha }}" \
-            out/
+            ./out/
 
-      - name: Smoke-test native addon loads and formats rich-text tables
+      - name: Smoke-test native addon and rich-text table formatting
         run: |
           docker run -i --rm --entrypoint node "${{ steps.meta.outputs.full_tag }}" - <<'EOF'
           const m = require('/app/dist/server-native.x64.node');
@@ -143,3 +246,62 @@ jobs:
           docker push "${{ steps.meta.outputs.latest_tag }}"
           docker push "${IMAGE_NAME}:sha-${{ steps.meta.outputs.short_sha }}"
           echo "Pushed: ${{ steps.meta.outputs.full_tag }}"
+
+  deploy-x240:
+    needs: build-and-push
+    if: github.actor == 'thomasNguyen-196' && github.ref == 'refs/heads/homelab-mcp-gemini-fixes'
+    runs-on: [self-hosted, x240-deploy]
+    timeout-minutes: 10
+    steps:
+      - name: Backup Postgres & deploy new AFFiNE image on X240
+        env:
+          NEW_IMAGE: ${{ needs.build-and-push.outputs.full_tag }}
+        run: |
+          set -euo pipefail
+          AFFINE_DIR="$HOME/homelab/affine"
+          COMPOSE="$AFFINE_DIR/compose.yaml"
+          BACKUP_DIR="$AFFINE_DIR/backups"
+          mkdir -p "$BACKUP_DIR"
+
+          PREV_IMAGE=$(grep -m1 'image:.*affine' "$COMPOSE" | awk '{print $2}')
+          echo "Previous image: $PREV_IMAGE"
+          echo "Target image:   $NEW_IMAGE"
+
+          echo "Backing up Postgres..."
+          docker exec affine_postgres pg_dump -U affine affine | gzip > "$BACKUP_DIR/pre-deploy-${{ github.run_number }}.sql.gz"
+          ls -1t "$BACKUP_DIR"/pre-deploy-*.sql.gz | tail -n +6 | xargs -r rm -f
+
+          echo "Pulling $NEW_IMAGE..."
+          docker pull "$NEW_IMAGE"
+
+          cp "$COMPOSE" "$COMPOSE.prev"
+          python3 - "$COMPOSE" "$NEW_IMAGE" <<'PY'
+          import re, sys
+          path, new_img = sys.argv[1], sys.argv[2]
+          txt = open(path).read()
+          txt = re.sub(r'(image:\s*)ghcr\.io/[^\s]+affine[^\s]*', rf'\g<1>{new_img}', txt)
+          open(path, 'w').write(txt)
+          PY
+
+          echo "Updating stack..."
+          if ! (cd "$AFFINE_DIR" && docker compose up -d affine_migration affine); then
+            echo "Deploy failed, rolling back compose.yaml..."
+            mv "$COMPOSE.prev" "$COMPOSE"
+            (cd "$AFFINE_DIR" && docker compose up -d affine_migration affine)
+            exit 1
+          fi
+
+          echo "Waiting for health check on http://127.0.0.1:3010/info..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3010/info >/dev/null 2>&1; then
+              echo "AFFiNE healthy on attempt $i!"
+              rm -f "$COMPOSE.prev"
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "Health check timed out! Rolling back to $PREV_IMAGE..."
+          mv "$COMPOSE.prev" "$COMPOSE"
+          (cd "$AFFINE_DIR" && docker compose up -d affine_migration affine)
+          exit 1

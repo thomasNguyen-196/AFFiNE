@@ -646,3 +646,110 @@ for (const status of [401, 403]) {
     );
   });
 }
+
+test('listEvents falls back to calendar-multiget when calendar-data returns 404 and decodes numeric/escaped line breaks', async t => {
+  const seenMethods: string[] = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk.toString();
+    });
+    req.on('end', () => {
+      seenMethods.push(`${req.method}:${body.includes('calendar-multiget') ? 'multiget' : body.includes('sync-collection') ? 'sync' : 'query'}`);
+      res.statusCode = 207;
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+
+      if (body.includes('calendar-multiget')) {
+        res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/calendars/user/home/lark-1.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"etag-1"</D:getetag>
+        <C:calendar-data>BEGIN:VCALENDAR&#13;&#10;VERSION:2.0&#13;&#10;BEGIN:VEVENT&#13;&#10;UID:lark-1&#13;&#10;DTSTART;TZID=Asia/Ho_Chi_Minh:20261229T120000&#13;&#10;DTEND;TZID=Asia/Ho_Chi_Minh:20261229T133000&#13;&#10;SUMMARY:Team Lunch\\, Q4&#13;&#10;DESCRIPTION:Line1\\nLine2\\\\nLiteral&#13;&#10;END:VEVENT&#13;&#10;END:VCALENDAR</C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`);
+        return;
+      }
+
+      res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/calendars/user/home/lark-1.ics</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"etag-1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop><C:calendar-data /></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`);
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  t.teardown(() => server.close());
+
+  const module = await createCalendarModule({
+    enabled: true,
+    allowInsecureHttp: true,
+    blockPrivateNetwork: false,
+    providers: [
+      {
+        id: 'lark-test',
+        label: 'Lark Test',
+        serverUrl: `${baseUrl}/caldav/`,
+        authType: 'basic',
+      },
+    ],
+  });
+  t.teardown(() => module.close());
+
+  const provider = module.get(CalDAVProvider);
+  const queryRes = await provider.listEvents({
+    account: {
+      id: 'acc-1',
+      provider: CalendarProviderName.CalDAV,
+      serverUrl: `${baseUrl}/caldav/`,
+      username: USERNAME,
+      email: USERNAME,
+      authType: 'basic',
+    } as any,
+    accessToken: PASSWORD,
+    calendarId: `${baseUrl}/calendars/user/home/`,
+    timeMin: '2026-12-28T00:00:00Z',
+    timeMax: '2026-12-30T00:00:00Z',
+  });
+
+  t.is(queryRes.events.length, 1);
+  t.is(queryRes.events[0].summary, 'Team Lunch, Q4');
+  t.is(queryRes.events[0].description, 'Line1\nLine2\\nLiteral');
+  t.deepEqual(seenMethods, ['REPORT:query', 'REPORT:multiget']);
+
+  seenMethods.length = 0;
+  const syncRes = await provider.listEvents({
+    account: {
+      id: 'acc-1',
+      provider: CalendarProviderName.CalDAV,
+      serverUrl: `${baseUrl}/caldav/`,
+      username: USERNAME,
+      email: USERNAME,
+      authType: 'basic',
+    } as any,
+    accessToken: PASSWORD,
+    calendarId: `${baseUrl}/calendars/user/home/`,
+    syncToken: 'token-1',
+  });
+
+  t.is(syncRes.events.length, 1);
+  t.not(syncRes.events[0].status, 'cancelled');
+  t.deepEqual(seenMethods, ['REPORT:sync', 'REPORT:multiget']);
+});

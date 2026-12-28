@@ -201,14 +201,24 @@ const buildDigestAuthHeader = (params: {
 };
 
 const unescapeIcalText = (value: string) =>
-  value
-    .replace(/\\n/gi, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\');
+  value.replace(/\\([\\,;nN])/g, (_, ch: string) =>
+    ch === 'n' || ch === 'N' ? '\n' : ch
+  );
+
+const normalizeIcalContent = (content: string) => {
+  let normalized = content
+    .replace(/&#(?:13|x0*[dD]);&#(?:10|x0*[aA]);/g, '\n')
+    .replace(/&#(?:13|10|x0*[dDaA]);/g, '\n');
+  // Some CalDAV servers (e.g. Lark) may return literal "\r\n" or "\n"
+  // sequences inside calendar-data instead of real line breaks.
+  if (!/[\r\n]/.test(normalized) && /\\r\\n|\\n/.test(normalized)) {
+    normalized = normalized.replace(/\\r\\n|\\r|\\n/g, '\n');
+  }
+  return normalized;
+};
 
 const unfoldIcalLines = (content: string) => {
-  const lines = content.split(/\r\n|\n|\r/);
+  const lines = normalizeIcalContent(content).split(/\r\n|\n|\r/);
   const unfolded: string[] = [];
   for (const line of lines) {
     if (!line) {
@@ -786,8 +796,20 @@ const isNotFoundResponse = (response: any) => {
     return true;
   }
   const propstats = toArray(response?.propstat);
+  if (!propstats.length) {
+    return false;
+  }
+  const hasSuccessPropstat = propstats.some(propstat => {
+    const code = parseStatusCode(propstat.status);
+    return !code || (code >= 200 && code < 300);
+  });
+  if (hasSuccessPropstat) {
+    return false;
+  }
   return propstats.some(propstat => parseStatusCode(propstat.status) === 404);
 };
+
+const CALDAV_MULTIGET_BATCH_SIZE = 50;
 
 @Injectable()
 export class CalDAVProvider extends CalendarProvider {
@@ -1124,38 +1146,12 @@ export class CalDAVProvider extends CalendarProvider {
     }
 
     const { responses, syncToken: nextSyncToken } = parseMultistatus(text);
-    const events: CalendarProviderEvent[] = [];
-
-    for (const item of responses) {
-      const href = readText(item.href ?? null);
-      if (!href) {
-        continue;
-      }
-      if (isNotFoundResponse(item)) {
-        events.push({
-          id: resolveHref(href, calendarUrl),
-          status: 'cancelled',
-          start: { dateTime: new Date(0).toISOString() },
-          end: { dateTime: new Date(0).toISOString() },
-          raw: { href },
-        });
-        continue;
-      }
-
-      const prop = getPropstat(item);
-      const calendarData = readText(prop?.['calendar-data'] ?? null);
-      if (!calendarData) {
-        continue;
-      }
-      const etag = readText(prop?.getetag ?? null);
-      events.push(
-        ...parseIcalEvents({
-          ical: calendarData,
-          href: resolveHref(href, calendarUrl),
-          etag,
-        })
-      );
-    }
+    const events = await this.collectEventsFromResponses(
+      client,
+      calendarUrl,
+      responses,
+      true
+    );
 
     return { events, nextSyncToken };
   }
@@ -1204,28 +1200,184 @@ export class CalDAVProvider extends CalendarProvider {
     }
 
     const { responses } = parseMultistatus(text);
+    const events = await this.collectEventsFromResponses(
+      client,
+      calendarUrl,
+      responses,
+      false
+    );
+
+    return { events };
+  }
+
+  private async collectEventsFromResponses(
+    client: CalDAVClient,
+    calendarUrl: string,
+    responses: any[],
+    treatNotFoundAsCancelled: boolean
+  ): Promise<CalendarProviderEvent[]> {
     const events: CalendarProviderEvent[] = [];
+    const missingDataHrefs: Array<{ href: string; rawHref: string; etag?: string | null }> = [];
+    const calendarPathname = (() => {
+      try {
+        return new URL(calendarUrl).pathname;
+      } catch {
+        return '';
+      }
+    })();
 
     for (const item of responses) {
-      const href = readText(item.href ?? null);
-      if (!href) {
+      const rawHref = readText(item.href ?? null);
+      if (!rawHref) {
         continue;
       }
+      const resolvedHref = resolveHref(rawHref, calendarUrl);
+      if (isNotFoundResponse(item)) {
+        if (treatNotFoundAsCancelled) {
+          events.push({
+            id: resolvedHref,
+            status: 'cancelled',
+            start: { dateTime: new Date(0).toISOString() },
+            end: { dateTime: new Date(0).toISOString() },
+            raw: { href: rawHref },
+          });
+        }
+        continue;
+      }
+
       const prop = getPropstat(item);
       const calendarData = readText(prop?.['calendar-data'] ?? null);
+      const etag = readText(prop?.getetag ?? null);
       if (!calendarData) {
+        // Skip the calendar collection entry itself if returned in PROPFIND/REPORT.
+        try {
+          if (new URL(resolvedHref).pathname === calendarPathname) {
+            continue;
+          }
+        } catch {
+          // fall through
+        }
+        missingDataHrefs.push({ href: resolvedHref, rawHref, etag });
         continue;
       }
-      const etag = readText(prop?.getetag ?? null);
+
       events.push(
         ...parseIcalEvents({
           ical: calendarData,
-          href: resolveHref(href, calendarUrl),
+          href: resolvedHref,
           etag,
         })
       );
     }
 
-    return { events };
+    if (!missingDataHrefs.length) {
+      return events;
+    }
+
+    const fetched = await this.calendarMultiget(
+      client,
+      calendarUrl,
+      missingDataHrefs
+    );
+    events.push(...fetched.events);
+
+    for (const missing of fetched.stillMissing) {
+      const response = await client.request(missing.href, { method: 'GET' });
+      if (!response.ok) {
+        continue;
+      }
+      const ical = await response.text();
+      if (!/BEGIN:VEVENT/i.test(ical)) {
+        continue;
+      }
+      events.push(
+        ...parseIcalEvents({
+          ical,
+          href: missing.href,
+          etag: response.headers.get('etag') ?? missing.etag,
+        })
+      );
+    }
+
+    return events;
+  }
+
+  private async calendarMultiget(
+    client: CalDAVClient,
+    calendarUrl: string,
+    items: Array<{ href: string; rawHref: string; etag?: string | null }>
+  ): Promise<{
+    events: CalendarProviderEvent[];
+    stillMissing: Array<{ href: string; rawHref: string; etag?: string | null }>;
+  }> {
+    const events: CalendarProviderEvent[] = [];
+    const stillMissing: Array<{ href: string; rawHref: string; etag?: string | null }> = [];
+
+    for (let i = 0; i < items.length; i += CALDAV_MULTIGET_BATCH_SIZE) {
+      const batch = items.slice(i, i + CALDAV_MULTIGET_BATCH_SIZE);
+      const hrefNodes = batch
+        .map(item => `  <D:href>${escape(item.rawHref)}</D:href>`)
+        .join('\n');
+      const body = `<?xml version="1.0" encoding="UTF-8"?>
+<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop>
+    <D:getetag />
+    <C:calendar-data />
+  </D:prop>
+${hrefNodes}
+</C:calendar-multiget>`;
+
+      const response = await client.request(calendarUrl, {
+        method: 'REPORT',
+        headers: {
+          Depth: '1',
+          'Content-Type': 'application/xml; charset=utf-8',
+        },
+        body,
+      });
+
+      if (!response.ok) {
+        stillMissing.push(...batch);
+        continue;
+      }
+
+      const text = await response.text();
+      const { responses } = parseMultistatus(text);
+      const resolvedByHref = new Set<string>();
+
+      for (const item of responses) {
+        const rawHref = readText(item.href ?? null);
+        if (!rawHref) {
+          continue;
+        }
+        const resolvedHref = resolveHref(rawHref, calendarUrl);
+        if (isNotFoundResponse(item)) {
+          resolvedByHref.add(resolvedHref);
+          continue;
+        }
+        const prop = getPropstat(item);
+        const calendarData = readText(prop?.['calendar-data'] ?? null);
+        if (!calendarData) {
+          continue;
+        }
+        resolvedByHref.add(resolvedHref);
+        const etag = readText(prop?.getetag ?? null);
+        events.push(
+          ...parseIcalEvents({
+            ical: calendarData,
+            href: resolvedHref,
+            etag,
+          })
+        );
+      }
+
+      for (const entry of batch) {
+        if (!resolvedByHref.has(entry.href)) {
+          stillMissing.push(entry);
+        }
+      }
+    }
+
+    return { events, stillMissing };
   }
 }
