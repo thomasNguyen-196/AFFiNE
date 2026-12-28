@@ -187,6 +187,9 @@ jobs:
         run: |
           cp ./out/server-native.x64.node ./packages/backend/native/server-native.x64.node
           cp ./out/server-native.x64.node ./packages/backend/native/server-native.node
+          # Bundler statically resolves all arch branches in packages/backend/native/index.js.
+          # Only server-native.x64.node is copied into the final x64 image.
+          touch ./packages/backend/native/server-native.arm64.node ./packages/backend/native/server-native.armv7.node
           yarn workspace @affine/server build
           ls -lh ./packages/backend/server/dist/
           cp ./packages/backend/server/dist/main.js ./out/main.js
