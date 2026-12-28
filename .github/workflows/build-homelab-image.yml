@@ -29,7 +29,7 @@ permissions:
 
 env:
   BASE_IMAGE: ghcr.io/toeverything/affine:2026.12.27-canary.904
-  NATIVE_BASE_IMAGE: ghcr.io/thomasnguyen-196/affine:2026.12.27-canary.904-homelab.1
+  NATIVE_BASE_IMAGE: ghcr.io/toeverything/affine:2026.12.27-canary.904
   RUST_IMAGE: rust:1.97.1-bookworm
   IMAGE_NAME: ghcr.io/thomasnguyen-196/affine
 
@@ -167,7 +167,7 @@ jobs:
           name: server-native-x64
           path: ./out
 
-      - name: Reuse native artifact from homelab.1 image (skips Rust rebuild)
+      - name: Reuse official server-native.x64.node from upstream image (keeps signed selfhost entitlement)
         if: needs.changes.outputs.native != 'true'
         run: |
           cid=$(docker create "${NATIVE_BASE_IMAGE}")
@@ -217,23 +217,25 @@ jobs:
             -t "${IMAGE_NAME}:sha-${{ steps.meta.outputs.short_sha }}" \
             ./out/
 
-      - name: Smoke-test native addon and rich-text table formatting
+      - name: Smoke-test official entitlement and patched main.js
         run: |
           docker run -i --rm --entrypoint node "${{ steps.meta.outputs.full_tag }}" - <<'EOF'
           const m = require('/app/dist/server-native.x64.node');
-          const keys = Object.keys(m);
-          console.log('Loaded keys:', keys.length);
-          if (!keys.includes('createDocWithMarkdown') || !keys.includes('updateDocWithMarkdown')) {
-            throw new Error('Missing expected exports');
+          const ent = m.resolveEntitlementV1({
+            deploymentType: 'selfhosted',
+            targetType: 'workspace',
+            now: '2026-12-28T00:00:00Z',
+          });
+          console.log('Entitlement:', ent.plan, ent.valid, ent.status, ent.quota);
+          if (!ent.valid) {
+            throw new Error('Entitlement invalid: ' + JSON.stringify(ent));
           }
-          const md = '| Col |\n|---|\n| **Bold** `code` _it_ |';
-          const bin = m.createDocWithMarkdown('Smoke', md, 'smoke_doc_1');
-          const out = m.parseDocToMarkdown(bin, 'smoke_doc_1');
-          const text = typeof out === 'string' ? out : (out && out.markdown);
-          console.log('Roundtrip MD:', JSON.stringify(out));
-          if (!text || !text.includes('**Bold**') || !text.includes('`code`') || !text.includes('_it_')) {
-            throw new Error('Unexpected table roundtrip output: ' + JSON.stringify(out));
+          const fs = require('node:fs');
+          const mainJs = fs.readFileSync('/app/dist/main.js', 'utf8');
+          if (!mainJs.includes('calendar-multiget')) {
+            throw new Error('Patched CalDAV calendar-multiget missing from main.js');
           }
+          console.log('CalDAV patch verified in /app/dist/main.js');
           EOF
 
       - name: Log in to GHCR
@@ -252,7 +254,7 @@ jobs:
 
   deploy-x240:
     needs: build-and-push
-    if: github.actor == 'thomasNguyen-196' && github.ref == 'refs/heads/homelab-mcp-gemini-fixes'
+    if: always() && needs.build-and-push.result == 'success' && github.actor == 'thomasNguyen-196' && github.ref == 'refs/heads/homelab-mcp-gemini-fixes'
     runs-on: [self-hosted, x240-deploy]
     timeout-minutes: 10
     steps:
