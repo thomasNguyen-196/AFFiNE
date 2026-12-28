@@ -8,6 +8,11 @@ members = [
   "./packages/frontend/native/schema",
   "./packages/frontend/native/sqlite_v1",
 ]
+exclude = [
+  "./patches/llm_adapter",
+  "./patches/llm_runtime",
+  "./patches/affine_doc_loader",
+]
 resolver = "3"
 
   [workspace.package]
