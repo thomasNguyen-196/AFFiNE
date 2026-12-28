@@ -1,0 +1,43 @@
+[package]
+authors     = ["DarkSky <darksky2048@gmail.com>"]
+description = "A Rust library for adapting various language model APIs to a unified interface."
+edition     = "2024"
+keywords    = ["llm", "language-model", "adapter", "api-client"]
+license     = "AGPL-3.0-only"
+name        = "llm_adapter"
+repository  = "https://github.com/darkskygit/llm_adapter"
+version     = "0.4.2"
+
+[features]
+benchmark-cli  = ["dep:anyhow", "dep:clap", "dep:rand", "dep:toml"]
+default        = ["reqwest-client"]
+reqwest-client = ["dep:reqwest"]
+schema         = ["dep:jsonschema", "dep:schemars"]
+ureq-client    = ["dep:ureq"]
+
+[dependencies]
+anyhow     = { version = "1.0", optional = true }
+base64     = "0.22"
+clap       = { version = "4", features = ["derive"], optional = true }
+jsonschema = { version = "0.47", default-features = false, optional = true }
+rand       = { version = "0.10", optional = true }
+reqwest    = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
+schemars   = { version = "1.2", optional = true }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+sha2       = "0.11"
+thiserror  = "2"
+toml       = { version = "1.1", optional = true }
+ureq       = { version = "3.3", default-features = false, features = ["gzip", "rustls"], optional = true }
+url        = "2.5"
+zeroize    = "1.8"
+
+[[bin]]
+name              = "llm_benchmark"
+path              = "src/bin/llm_benchmark.rs"
+required-features = ["benchmark-cli"]
+
+[[bin]]
+name              = "llm_compat"
+path              = "src/bin/llm_compat.rs"
+required-features = ["benchmark-cli"]

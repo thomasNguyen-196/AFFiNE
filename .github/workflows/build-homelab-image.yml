@@ -1,0 +1,132 @@
+name: Build Homelab AFFiNE Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: "Image tag suffix (default: homelab.1)"
+        required: false
+        default: "homelab.1"
+  push:
+    branches:
+      - homelab-mcp-gemini-fixes
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "patches/**"
+      - "packages/backend/native/**"
+      - ".github/workflows/build-homelab-image.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BASE_IMAGE: ghcr.io/toeverything/affine:2026.12.27-canary.904
+  RUST_IMAGE: rust:1.97.1-bookworm
+  IMAGE_NAME: ghcr.io/thomasnguyen-196/affine
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: meta
+        run: |
+          SUFFIX="${{ inputs.tag_suffix || 'homelab.1' }}"
+          BASE_TAG="${BASE_IMAGE##*:}"
+          echo "full_tag=${IMAGE_NAME}:${BASE_TAG}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${IMAGE_NAME}:homelab-latest" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Free extra disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          df -h
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/cargo-home/registry
+            .ci-cache/cargo-home/git
+            .ci-cache/target
+          key: affine-native-bookworm-1.97.1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/**/Cargo.toml') }}
+          restore-keys: |
+            affine-native-bookworm-1.97.1-
+
+      - name: Test Gemini signature replay & build affine_server_native (Bookworm / glibc 2.36)
+        run: |
+          mkdir -p .ci-cache/cargo-home .ci-cache/target out
+          docker run --rm \
+            -e CARGO_HOME=/cargo-cache \
+            -e CARGO_TARGET_DIR=/cache/target \
+            -e HOST_UID=$(id -u) \
+            -e HOST_GID=$(id -g) \
+            -v "${GITHUB_WORKSPACE}:/src" \
+            -v "${GITHUB_WORKSPACE}/.ci-cache/cargo-home:/cargo-cache" \
+            -v "${GITHUB_WORKSPACE}/.ci-cache/target:/cache/target" \
+            -w /src \
+            "${RUST_IMAGE}" \
+            bash -lc '
+              set -euo pipefail
+              trap "chown -R ${HOST_UID}:${HOST_GID} /src/.ci-cache /src/out 2>/dev/null || true" EXIT
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                cmake clang libclang-dev pkg-config nasm python3 build-essential >/dev/null
+              cargo test --manifest-path patches/llm_runtime/Cargo.toml --features ureq-client,schema should_replay_streamed_gemini_signature_result_into_next_request
+              cargo build --release -p affine_server_native
+              ls -lh /cache/target/release/libaffine_server_native.so
+              cp /cache/target/release/libaffine_server_native.so /src/out/server-native.x64.node
+            '
+          ls -lh out/server-native.x64.node
+
+      - name: Build final AFFiNE image with patched native binary
+        run: |
+          cat > out/Dockerfile <<EOF
+          FROM ${BASE_IMAGE}
+          COPY server-native.x64.node /app/dist/server-native.x64.node
+          EOF
+          docker build \
+            -f out/Dockerfile \
+            -t "${{ steps.meta.outputs.full_tag }}" \
+            -t "${{ steps.meta.outputs.latest_tag }}" \
+            -t "${IMAGE_NAME}:sha-${{ steps.meta.outputs.short_sha }}" \
+            out/
+
+      - name: Smoke-test native addon loads and formats rich-text tables
+        run: |
+          docker run -i --rm --entrypoint node "${{ steps.meta.outputs.full_tag }}" - <<'EOF'
+          const m = require('/app/dist/server-native.x64.node');
+          const keys = Object.keys(m);
+          console.log('Loaded keys:', keys.length);
+          if (!keys.includes('createDocWithMarkdown') || !keys.includes('updateDocWithMarkdown')) {
+            throw new Error('Missing expected exports');
+          }
+          const md = '| Col |\n|---|\n| **Bold** `code` _it_ |';
+          const bin = m.createDocWithMarkdown('Smoke', md, 'smoke_doc_1');
+          const out = m.parseDocToMarkdown(bin, 'smoke_doc_1');
+          console.log('Roundtrip MD:', JSON.stringify(out));
+          if (!out || !out.includes('**Bold**') || !out.includes('`code`') || !out.includes('_it_')) {
+            throw new Error('Unexpected table roundtrip output: ' + JSON.stringify(out));
+          }
+          EOF
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push images to GHCR
+        run: |
+          docker push "${{ steps.meta.outputs.full_tag }}"
+          docker push "${{ steps.meta.outputs.latest_tag }}"
+          docker push "${IMAGE_NAME}:sha-${{ steps.meta.outputs.short_sha }}"
+          echo "Pushed: ${{ steps.meta.outputs.full_tag }}"

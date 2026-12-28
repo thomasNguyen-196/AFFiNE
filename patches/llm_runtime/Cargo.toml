@@ -1,0 +1,23 @@
+[package]
+authors     = ["DarkSky <darksky2048@gmail.com>"]
+description = "Abstractions and primitives for building agents and runtimes on top of llm_adapter."
+edition     = "2024"
+keywords    = ["llm", "language-model", "adapter", "api-client"]
+license     = "AGPL-3.0-only"
+name        = "llm_runtime"
+repository  = "https://github.com/darkskygit/llm_adapter"
+version     = "0.4.0"
+
+[features]
+default        = ["reqwest-client"]
+reqwest-client = ["llm_adapter/reqwest-client"]
+schema         = ["dep:schemars", "llm_adapter/schema"]
+ureq-client    = ["llm_adapter/ureq-client"]
+
+[dependencies]
+jsonschema  = { version = "0.47", default-features = false }
+llm_adapter = { version = "0.4", path = "../llm_adapter", default-features = false }
+schemars    = { version = "1.2", optional = true }
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1.0"
+thiserror   = "2"
