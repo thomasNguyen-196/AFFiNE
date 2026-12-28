@@ -50,7 +50,8 @@ jobs:
           df -h
 
       - name: Restore Cargo cache
-        uses: actions/cache@v4
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             .ci-cache/cargo-home/registry
@@ -87,6 +88,16 @@ jobs:
             '
           ls -lh out/server-native.x64.node
 
+      - name: Save Cargo cache
+        if: success() && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ci-cache/cargo-home/registry
+            .ci-cache/cargo-home/git
+            .ci-cache/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
       - name: Build final AFFiNE image with patched native binary
         run: |
           cat > out/Dockerfile <<EOF
@@ -112,8 +123,9 @@ jobs:
           const md = '| Col |\n|---|\n| **Bold** `code` _it_ |';
           const bin = m.createDocWithMarkdown('Smoke', md, 'smoke_doc_1');
           const out = m.parseDocToMarkdown(bin, 'smoke_doc_1');
+          const text = typeof out === 'string' ? out : (out && out.markdown);
           console.log('Roundtrip MD:', JSON.stringify(out));
-          if (!out || !out.includes('**Bold**') || !out.includes('`code`') || !out.includes('_it_')) {
+          if (!text || !text.includes('**Bold**') || !text.includes('`code`') || !text.includes('_it_')) {
             throw new Error('Unexpected table roundtrip output: ' + JSON.stringify(out));
           }
           EOF
